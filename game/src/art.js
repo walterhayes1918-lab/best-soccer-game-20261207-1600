@@ -177,37 +177,154 @@ export function drawGoals(scene) {
   return g;
 }
 
-// A player sprite: shadow, shirt disc with darker ring, white number,
-// direction nose, and a ring layer used for the active-player indicator
-// and the shot-charge power ring.
+// ---- Pixel players ----
+// Hand-drawn 16x16 pixel characters: 5 base facings (N/S/E/NE/SE) x 2 run
+// frames; W/NW/SW are mirrors. One shared grid, drawn to a canvas texture
+// per team+number and shown at integer 2x (32px on screen). Facing is
+// pre-drawn frames, never runtime rotation (pixel rule 6); the shirt
+// number is a 3x5 pixel digit baked into the shirt.
+const PX = {
+  H: '#2A1F16', // hair
+  S: '#E8B98A', // skin
+  P: '#3A3630', // shorts
+  W: '#FFFCF0', // white: socks + shirt number
+  E: '#100F0F', // eyes
+  D: '#100F0F', // shoes
+};
+const PX_SHIRT = { home: '#AF3029', away: '#205EA6' };
+const PX_DIGITS = {
+  1: ['.X.', 'XX.', '.X.', '.X.', 'XXX'],
+  2: ['XXX', '..X', 'XXX', 'X..', 'XXX'],
+  3: ['XXX', '..X', 'XXX', '..X', 'XXX'],
+  4: ['X.X', 'X.X', 'XXX', '..X', '..X'],
+  5: ['XXX', 'X..', 'XXX', '..X', 'XXX'],
+};
+// Each entry: [standing frame, running frame]; 16 rows of 16 chars.
+const PX_MAPS = {
+  S: [
+    ['.....HHHHHH.....', '....HHHHHHHH....', '....HSSSSSSH....', '....HSSSSSSH....',
+     '....HSESSESH....', '.....SSSSSS.....', '....TTTTTTTT....', '...TTTTTTTTTT...',
+     '...TTTTTTTTTT...', '...TTTTTTTTTT...', '....TTTTTTTT....', '....PPPPPPPP....',
+     '.....PPPPPP.....', '.....SS..SS.....', '.....WW..WW.....', '.....DD..DD.....'],
+    ['.....HHHHHH.....', '....HHHHHHHH....', '....HSSSSSSH....', '....HSSSSSSH....',
+     '....HSESSESH....', '.....SSSSSS.....', '....TTTTTTTT....', '...TTTTTTTTTT...',
+     '...TTTTTTTTTT...', '...TTTTTTTTTT...', '....TTTTTTTT....', '....PPPPPPPP....',
+     '.....PPPPPP.....', '....SS....SS....', '....WW....WW....', '....DD.....DD...'],
+  ],
+  N: [
+    ['.....HHHHHH.....', '....HHHHHHHH....', '....HHHHHHHH....', '....HHHHHHHH....',
+     '....HHHHHHHH....', '.....HHHHHH.....', '....TTTTTTTT....', '...TTTTTTTTTT...',
+     '...TTTTTTTTTT...', '...TTTTTTTTTT...', '....TTTTTTTT....', '....PPPPPPPP....',
+     '.....PPPPPP.....', '.....SS..SS.....', '.....WW..WW.....', '.....DD..DD.....'],
+    ['.....HHHHHH.....', '....HHHHHHHH....', '....HHHHHHHH....', '....HHHHHHHH....',
+     '....HHHHHHHH....', '.....HHHHHH.....', '....TTTTTTTT....', '...TTTTTTTTTT...',
+     '...TTTTTTTTTT...', '...TTTTTTTTTT...', '....TTTTTTTT....', '....PPPPPPPP....',
+     '.....PPPPPP.....', '....SS....SS....', '....WW....WW....', '....DD.....DD...'],
+  ],
+  E: [
+    ['......HHHHHH....', '.....HHHHHHHH...', '.....HHSSSSSS...', '.....HHSSSSSS...',
+     '.....HHSSSSSES..', '......SSSSSS....', '....TTTTTTTT....', '....TTTTTTTTTT..',
+     '....TTTTTTTTTT..', '....TTTTTTTTTT..', '.....TTTTTTT....', '.....PPPPPPP....',
+     '......PPPPPP....', '.......SS.SS....', '.......WW.WW....', '.......DD.DDD...'],
+    ['......HHHHHH....', '.....HHHHHHHH...', '.....HHSSSSSS...', '.....HHSSSSSS...',
+     '.....HHSSSSSES..', '......SSSSSS....', '....TTTTTTTT....', '....TTTTTTTTTT..',
+     '....TTTTTTTTTT..', '....TTTTTTTTTT..', '.....TTTTTTT....', '.....PPPPPPP....',
+     '......PPPPPP....', '......SS..SS....', '......WW..WW....', '.....DDD...DDD..'],
+  ],
+  NE: [
+    ['.....HHHHHH.....', '....HHHHHHHH....', '....HHHHSSSS....', '....HHHHSSSS....',
+     '....HHHHSSSES...', '.....HHSSSSS....', '....TTTTTTTT....', '...TTTTTTTTTT...',
+     '...TTTTTTTTTT...', '...TTTTTTTTTT...', '....TTTTTTTT....', '....PPPPPPPP....',
+     '.....PPPPPP.....', '.....SS..SS.....', '.....WW..WW.....', '.....DD..DD.....'],
+    ['.....HHHHHH.....', '....HHHHHHHH....', '....HHHHSSSS....', '....HHHHSSSS....',
+     '....HHHHSSSES...', '.....HHSSSSS....', '....TTTTTTTT....', '...TTTTTTTTTT...',
+     '...TTTTTTTTTT...', '...TTTTTTTTTT...', '....TTTTTTTT....', '....PPPPPPPP....',
+     '.....PPPPPP.....', '....SS....SS....', '....WW....WW....', '....DD.....DD...'],
+  ],
+  SE: [
+    ['.....HHHHHH.....', '....HHHHHHHH....', '....HSSSSSSH....', '....HSSSSSSH....',
+     '....HSESSESS....', '.....SSSSSS.....', '....TTTTTTTT....', '...TTTTTTTTTT...',
+     '...TTTTTTTTTT...', '...TTTTTTTTTT...', '....TTTTTTTT....', '....PPPPPPPP....',
+     '.....PPPPPP.....', '.....SS..SS.....', '.....WW..WW.....', '.....DD..DD.....'],
+    ['.....HHHHHH.....', '....HHHHHHHH....', '....HSSSSSSH....', '....HSSSSSSH....',
+     '....HSESSESS....', '.....SSSSSS.....', '....TTTTTTTT....', '...TTTTTTTTTT...',
+     '...TTTTTTTTTT...', '...TTTTTTTTTT...', '....TTTTTTTT....', '....PPPPPPPP....',
+     '.....PPPPPP.....', '....SS....SS....', '....WW....WW....', '....DD.....DD...'],
+  ],
+};
+// Direction order: 0=E 1=SE 2=S 3=SW 4=W 5=NW 6=N 7=NE.
+const PX_DIRS = ['E', 'SE', 'S', 'SE', 'E', 'NE', 'N', 'NE'];
+const PX_MIRROR = [false, false, false, true, true, true, false, false];
+
+function pxDrawFrame(ctx, side, num, dir, frame, ox, oy) {
+  let rows = PX_MAPS[PX_DIRS[dir]][frame];
+  if (PX_MIRROR[dir]) rows = rows.map((r) => [...r].reverse().join(''));
+  const shirt = PX_SHIRT[side];
+  for (let y = 0; y < 16; y++) {
+    for (let x = 0; x < 16; x++) {
+      const ch = rows[y][x];
+      if (ch === '.') continue;
+      ctx.fillStyle = ch === 'T' ? shirt : PX[ch];
+      ctx.fillRect(ox + x, oy + y, 1, 1);
+    }
+  }
+  // Shirt number, 3x5 pixel digit baked into the shirt front/back.
+  const glyph = PX_DIGITS[num];
+  const dx = PX_MIRROR[dir] ? 6 : 7;
+  for (let y = 0; y < 5; y++) {
+    for (let x = 0; x < 3; x++) {
+      if (glyph[y][x] === 'X') {
+        ctx.fillStyle = PX.W;
+        ctx.fillRect(ox + dx + x, oy + 6 + y, 1, 1);
+      }
+    }
+  }
+}
+
+// Quantize a continuous facing angle to one of the 8 pre-drawn directions.
+export function quantizeFacing(angle) {
+  const idx = Math.round(angle / (Math.PI / 4)) % 8;
+  return (idx + 8) % 8;
+}
+
+// One canvas texture per team+number: 8 directions x 2 frames, 16px cells.
+export function buildPlayerTexture(scene, side, num) {
+  const key = 'px-' + side + '-' + num;
+  if (scene.textures.exists(key)) return key;
+  const canvas = document.createElement('canvas');
+  canvas.width = 128;
+  canvas.height = 32;
+  const ctx = canvas.getContext('2d');
+  for (let d = 0; d < 8; d++) {
+    for (let f = 0; f < 2; f++) {
+      pxDrawFrame(ctx, side, num, d, f, d * 16, f * 16);
+    }
+  }
+  scene.textures.addCanvas(key, canvas);
+  const tex = scene.textures.get(key);
+  for (let d = 0; d < 8; d++) {
+    for (let f = 0; f < 2; f++) {
+      tex.add(d * 2 + f, 0, d * 16, f * 16, 16, 16);
+    }
+  }
+  return key;
+}
+
+// A player sprite: shadow, pixel character (integer 2x scale, frame picked
+// from facing + run phase), and a ring layer used for the active-player
+// indicator and the shot-charge power ring.
 export function createPlayer(scene, spec) {
-  const shirt = spec.side === 'home' ? PALETTE.red : PALETTE.blue;
-  const dark = spec.side === 'home' ? PALETTE.redDark : PALETTE.blueDark;
+  const key = buildPlayerTexture(scene, spec.side, spec.num);
   const c = scene.add.container(0, 0);
   const shadow = scene.add.graphics();
   shadow.fillStyle(PALETTE.black, 0.18);
-  shadow.fillEllipse(0, 13, 26, 10);
-  const body = scene.add.graphics();
-  body.fillStyle(shirt, 1);
-  body.fillCircle(0, 0, LAYOUT.playerR);
-  body.lineStyle(2.5, dark, 1);
-  body.strokeCircle(0, 0, LAYOUT.playerR);
-  body.fillStyle(PALETTE.white, 0.28);
-  body.fillCircle(-5, -5, 4);
-  const nose = scene.add.graphics();
-  nose.fillStyle(PALETTE.paper, 1);
-  nose.fillTriangle(0, -21, -5, -12, 5, -12);
-  const num = scene.add.text(0, 0.5, String(spec.num), {
-    fontFamily: '"Trebuchet MS", Verdana, sans-serif',
-    fontSize: '13px',
-    fontStyle: 'bold',
-    color: '#FFFCF0',
-  });
-  num.setOrigin(0.5, 0.5);
+  shadow.fillEllipse(0, 10, 26, 8);
+  const image = scene.add.image(0, -6, key, 4);
+  image.setScale(2);
   const ringG = scene.add.graphics();
-  c.add([shadow, body, nose, num, ringG]);
+  c.add([shadow, image, ringG]);
   c.setDepth(5);
-  return { container: c, ringG, noseG: nose };
+  return { container: c, ringG, image };
 }
 
 export function createBall(scene) {

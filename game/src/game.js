@@ -7,6 +7,7 @@ import Phaser from 'phaser';
 import {
   PALETTE, LAYOUT, mulberry32, drawPitch, drawStands, drawGoals,
   createPlayer, createBall, drawPlayerRing, makeHud, CONFETTI_COLORS,
+  quantizeFacing,
 } from './art.js';
 import { SoundSynth } from './audio.js';
 
@@ -82,7 +83,7 @@ export class SoccerScene extends Phaser.Scene {
           x: 0, y: 0, vx: 0, vy: 0, facing: side === HOME ? 0 : Math.PI,
           speed: PLAYER_SPEED, stumble: 0, tackleCd: 0, aiCd: 0,
           anchorX: 0, anchorY: 0,
-          container: spr.container, ringG: spr.ringG, noseG: spr.noseG,
+          container: spr.container, ringG: spr.ringG, image: spr.image,
         };
         this.players.push(pl);
       }
@@ -1096,14 +1097,16 @@ export class SoccerScene extends Phaser.Scene {
   syncVisuals() {
     for (const pl of this.players) {
       pl.container.setPosition(Math.round(pl.x), Math.round(pl.y));
-      pl.noseG.setRotation(pl.facing + Math.PI / 2);
+      // Pixel facing: quantize to a pre-drawn direction frame; running
+      // alternates the two leg frames, standing uses the still frame.
+      // No runtime rotation or fractional scale on the sprite (pixel rules).
+      const sp = Math.hypot(pl.vx, pl.vy);
+      const dir = quantizeFacing(pl.facing);
+      const frame = sp > 40 ? (Math.floor(this.time.now / 140) % 2) : 0;
+      pl.image.setFrame(dir * 2 + frame);
       const isActive = this.active === pl;
       const charge = isActive && this.charging ? this.charge : 0;
       drawPlayerRing(pl.ringG, isActive, charge);
-      // Running bob: scale the disc slightly with speed.
-      const sp = Math.hypot(pl.vx, pl.vy);
-      const bob = sp > 40 ? 1 + Math.sin(this.time.now / 70 + pl.num * 2) * 0.03 : 1;
-      pl.container.setScale(bob);
     }
     this.ball.container.setPosition(Math.round(this.ball.x), Math.round(this.ball.y));
   }
