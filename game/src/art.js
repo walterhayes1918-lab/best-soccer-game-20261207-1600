@@ -43,7 +43,7 @@ export const CONFETTI_COLORS = [
   0x66800B, 0x24837B, 0xA02F6F, 0xFFFCF0,
 ];
 
-const DOT_COLORS = [
+export const DOT_COLORS = [
   0xAF3029, 0x205EA6, 0xAD8301, 0xFFFCF0,
   0xBC5215, 0x66800B, 0x24837B, 0xD14D41,
 ];
@@ -73,6 +73,18 @@ export function drawPitch(scene) {
     g.fillStyle(i % 2 === 0 ? PALETTE.grassA : PALETTE.grassB, 1);
     g.fillRect(p.x + i * sw, p.y, sw + 1, p.h);
   }
+  // Mow texture: deterministic speckles so the pitch reads as grass, not
+  // flat paint. Fixed seed, so every render matches.
+  const speck = mulberry32(99);
+  for (let i = 0; i < 420; i++) {
+    const sx = p.x + speck() * p.w;
+    const sy = p.y + speck() * p.h;
+    g.fillStyle(speck() < 0.5 ? PALETTE.grassA : PALETTE.grassB, 0.55);
+    g.fillRect(Math.floor(sx), Math.floor(sy), 4, 2);
+  }
+  // Touchline depth: a soft inner shadow where the pitch meets the boards.
+  g.lineStyle(10, PALETTE.black, 0.10);
+  g.strokeRect(p.x + 5, p.y + 5, p.w - 10, p.h - 10);
   // Line work, paper white.
   g.lineStyle(3, PALETTE.paper, 0.95);
   g.strokeRect(p.x, p.y, p.w, p.h);
@@ -128,7 +140,7 @@ export function drawStands(scene, rng) {
   g.fillRect(LAYOUT.pitch.x, 650, LAYOUT.pitch.w, 7);
   g.setDepth(0);
   const wordsTop = [
-    ['EMBER FOXES', 224], ['SUNDAY DERBY', 640], ['MAKE.FUN', 1056],
+    ['EMBER FOXES', 224], ['MAKE.FUN', 1056],
   ];
   const wordsBottom = [
     ['HARBOR GULLS', 224], ['SUNDAY DERBY', 640], ['MAKE.FUN', 1056],
@@ -356,9 +368,9 @@ export function drawPlayerRing(g, active, charge) {
   g.fillTriangle(0, -34, -7, -24, 7, -24);
   if (charge > 0.02) {
     const col = charge > 0.66 ? PALETTE.orange : PALETTE.yellow;
-    g.lineStyle(5, col, 1);
+    g.lineStyle(6, col, 1);
     g.beginPath();
-    g.arc(0, 0, 26, -Math.PI / 2, -Math.PI / 2 + charge * Math.PI * 2, false);
+    g.arc(0, 0, 28, -Math.PI / 2, -Math.PI / 2 + charge * Math.PI * 2, false);
     g.strokePath();
   }
 }
@@ -410,6 +422,10 @@ export function makeHud(scene) {
   });
   clock.setOrigin(1, 0.5);
   clock.setDepth(11);
+  // Hint bar: a solid backing so the control line never sits on the
+  // spectator dots (it was unreadable against the crowd).
+  g.fillStyle(PALETTE.black, 0.55);
+  g.fillRoundedRect(48, 670, 700, 44, 6);
   const hint = scene.add.text(56, 676,
     'WASD / Arrows — move   ·   Hold SPACE — charge shot, release to shoot   ·   X — pass lane\n' +
     'Click teammate — pass   ·   Click grass — switch player   ·   P pause   ·   M mute   ·   R restart', {

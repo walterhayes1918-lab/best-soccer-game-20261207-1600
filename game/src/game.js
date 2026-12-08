@@ -7,7 +7,7 @@ import Phaser from 'phaser';
 import {
   PALETTE, LAYOUT, mulberry32, drawPitch, drawStands, drawGoals,
   createPlayer, createBall, drawPlayerRing, makeHud, CONFETTI_COLORS,
-  quantizeFacing,
+  DOT_COLORS, quantizeFacing,
 } from './art.js';
 import { SoundSynth } from './audio.js';
 
@@ -40,11 +40,18 @@ export class SoccerScene extends Phaser.Scene {
     this.state = 'title'; // title | countdown | play | goal | kickin | fulltime
     this.staged = false;
     this.paused = false;
+    this.gameT = 0; // accumulated simulation time (deterministic; the AI
+    // weave reads this, never the wall clock, so seeded runs repeat).
     this.rng = mulberry32(1);
     this.players = [];
     this.confetti = [];
     this.puffs = [];
+    this.rings = [];
     this.trail = [];
+    this.hitstopT = 0;
+    this.scorer = null;
+    this.spBendDir = 0;
+    this.cheerDrawn = false;
     this.ball = null;
     this.active = null;
     this.homeScore = 0;
@@ -66,6 +73,13 @@ export class SoccerScene extends Phaser.Scene {
     const params = new URLSearchParams(window.location.search);
     const seed = parseInt(params.get('seed') || '1', 10) || 1;
     const shot = params.get('shot') || null;
+    // Self-play harness (ablation / determinism): ?selfplay=1&bend=on|off&acc=on|off
+    this.selfplay = params.get('selfplay') === '1';
+    this.bendOn = params.get('bend') !== 'off';
+    this.accTradeoff = params.get('acc') !== 'off';
+    // Fast-forward for self-play: ?speed=N runs the sim N x real time in
+    // fixed 1/60s substeps (physics stays at full fidelity).
+    this.timeScale = this.selfplay ? (parseInt(params.get('speed') || '10', 10) || 10) : 1;
     // RNG is seeded only now, after Phaser has booted.
     this.rng = mulberry32(seed);
     this.sound = new SoundSynth();
@@ -119,6 +133,17 @@ export class SoccerScene extends Phaser.Scene {
     else if (shot === 'goal') this.stageGoal();
     else if (shot === 'fulltime') this.stageFulltime();
     else if (shot === 'title') this.staged = true;
+    if (this.selfplay) {
+      // Headless self-play: skip the title, kick off at once, report the
+      // final score into the DOM for the harness to read.
+      const d = document.createElement('div');
+      d.id = 'selfplay-result';
+      d.textContent = 'RUNNING';
+      document.body.appendChild(d);
+      this.staged = false;
+      this.titleBox.setVisible(false);
+      this.startCountdown();
+    }
   }
 
   // ---------- overlays ----------
@@ -145,7 +170,8 @@ export class SoccerScene extends Phaser.Scene {
     const rules = this.add.text(640, 330,
       '5-a-side derby · 3-minute match · first to outscore the Gulls\n' +
       'Hold SPACE to charge a shot — release to strike, then bend it\n' +
-      'with the arrow keys while the ball flies. Hold X for a pass lane.', {
+      'with the arrow keys while the ball flies. Hold X for a pass lane.\n' +
+      'Straight shots get read — bend it late to beat the keeper.', {
       fontFamily: '"Trebuchet MS", Verdana, sans-serif', fontSize: '16px', color: '#100F0F', align: 'center', lineSpacing: 8,
     });
     rules.setOrigin(0.5, 0.5);
@@ -215,6 +241,18 @@ export class SoccerScene extends Phaser.Scene {
     this.kickinText.setOrigin(0.5, 0.5);
     this.kickinText.setDepth(20);
     this.kickinText.setVisible(false);
+    // Contextual coach hint: appears above the carrier / ball when the
+    // moment calls for the shot or the bend (first-two-minutes onboarding).
+    this.coachText = this.add.text(640, 300, '', {
+      fontFamily: '"Trebuchet MS", Verdana, sans-serif', fontSize: '15px', fontStyle: 'bold', color: '#FFFCF0',
+      stroke: '#100F0F', strokeThickness: 4, align: 'center',
+    });
+    this.coachText.setOrigin(0.5, 0.5);
+    this.coachText.setDepth(12);
+    this.coachText.setVisible(false);
+    // Crowd-wave layer: redrawn during goal celebrations only.
+    this.cheerG = this.add.graphics();
+    this.cheerG.setDepth(1);
   }
 
   buildBanner() {
@@ -250,7 +288,9 @@ export class SoccerScene extends Phaser.Scene {
     this.passTarget = null;
     this.confetti = [];
     this.puffs = [];
+    this.rings = [];
     this.trail = [];
+    this.scorer = null;
     this.titleBox.setVisible(false);
     this.banner.setVisible(false);
     this.resultBox.setVisible(false);
@@ -332,6 +372,7 @@ export class SoccerScene extends Phaser.Scene {
     this.staged = true;
     this.updateHud();
     this.syncVisuals();
+    this.updateCoachHint();
   }
 
   stageGoal() {
@@ -340,19 +381,20 @@ export class SoccerScene extends Phaser.Scene {
     this.awayScore = 1;
     this.clock = 134;
     this.ball.owner = null;
-    this.ball.x = 1240;
+    this.ball.x = 1244;
     this.ball.y = 356;
     this.ball.vx = 0;
     this.ball.vy = 0;
     const scorer = this.players.find((q) => q.side === HOME && q.role === 'FW');
-    scorer.x = 1150;
+    scorer.x = 1140;
     scorer.y = 356;
     scorer.facing = 0;
     this.active = scorer;
+    this.scorer = scorer;
     this.showGoalBanner(scorer, true);
-    this.spawnConfetti(1246, 356);
+    this.spawnConfetti(1244, 356);
     // Pre-step the confetti so it hangs mid-air, then freeze.
-    for (let i = 0; i < 28; i++) this.stepConfetti(1 / 60);
+    for (let i = 0; i < 20; i++) this.stepConfetti(1 / 60);
     this.state = 'goal';
     this.staged = true;
     this.updateHud();
@@ -436,7 +478,28 @@ export class SoccerScene extends Phaser.Scene {
   // ---------- main loop ----------
 
   update(time, delta) {
+    this._frames = (this._frames || 0) + 1;
     const dt = Math.min(delta / 1000, 1 / 30);
+    // Self-play fast-forward: fixed 1/60s substeps from an accumulator, so
+    // the simulation is a pure function of (seed, flags) — real frame
+    // jitter changes only wall-clock duration, never the outcome.
+    if (this.timeScale > 1) {
+      this._acc = (this._acc || 0) + dt * this.timeScale;
+      let guard = 0;
+      while (this._acc >= 1 / 60 && guard++ < 400) {
+        this._acc -= 1 / 60;
+        this.stepUpdate(1 / 60);
+        if (this.state === 'fulltime' || this.staged) break;
+      }
+      return;
+    }
+    this.stepUpdate(dt);
+  }
+
+  stepUpdate(dt) {
+    // Simulation clock: advances only while the ball is live, so the AI
+    // weave phase is deterministic from kick-off, never wall-clock.
+    if (this.state === 'play') this.gameT += dt;
     // Global keys, handled even when paused.
     if (Phaser.Input.Keyboard.JustDown(this.keys.M)) {
       this.sound.muted = !this.sound.muted;
@@ -521,7 +584,14 @@ export class SoccerScene extends Phaser.Scene {
     }
 
     // state === 'play'
+    // Hitstop: freeze the world briefly on a strike so the hit lands.
+    if (this.hitstopT > 0) {
+      this.hitstopT -= dt;
+      this.syncVisuals();
+      return;
+    }
     this.clock += dt;
+    if (this.selfplay) this.reportSelfplayProgress();
     if (this.clock >= MATCH_LEN) {
       this.clock = MATCH_LEN;
       this.updateHud();
@@ -529,6 +599,7 @@ export class SoccerScene extends Phaser.Scene {
       this.ball.owner = null;
       this.sound.whistle(2);
       this.showResult();
+      if (this.selfplay) this.reportSelfplay();
       this.syncVisuals();
       return;
     }
@@ -556,6 +627,52 @@ export class SoccerScene extends Phaser.Scene {
     this.stepPuffs(dt);
     this.stepTrail(dt);
     if (this.passLaneOn) this.drawPassLane();
+    this.updateCoachHint();
+  }
+
+  // Contextual coach hint: the one line a newcomer needs at this moment.
+  updateCoachHint() {
+    const b = this.ball;
+    const c = this.coachText;
+    if (this.selfplay || this.state !== 'play') { c.setVisible(false); return; }
+    const goalX = LAYOUT.pitch.x + LAYOUT.pitch.w;
+    if (b.shot && b.owner === null && b.bend > 0) {
+      // Fixed slot under the scoreboard: never overlaps a player, the
+      // ball, or the goal frame, wherever the action is.
+      c.setText('BEND IT — ↑ ↓');
+      c.setPosition(640, 100);
+      c.setVisible(true);
+      return;
+    }
+    const carrier = b.owner;
+    if (carrier && carrier.side === HOME) {
+      const dGoal = dist(carrier.x, carrier.y, goalX, LAYOUT.centre.y);
+      if (dGoal < 340) {
+        c.setText(this.charging
+          ? 'RELEASE TO SHOOT — THEN BEND ↑ ↓'
+          : 'HOLD SPACE TO CHARGE YOUR SHOT');
+        c.setPosition(640, 100);
+        c.setVisible(true);
+        return;
+      }
+    }
+    c.setVisible(false);
+  }
+
+  reportSelfplay() {
+    const s = 'RESULT ' + this.homeScore + '-' + this.awayScore;
+    const el = document.getElementById('selfplay-result');
+    if (el) el.textContent = s;
+    document.title = s;
+  }
+
+  // Live progress line for the headless harness (clock + score + frames).
+  reportSelfplayProgress() {
+    const sec = Math.floor(this.clock);
+    if (sec === this._lastSec) return;
+    this._lastSec = sec;
+    const el = document.getElementById('selfplay-result');
+    if (el) el.textContent = 'RUNNING ' + sec + 's ' + this.homeScore + '-' + this.awayScore + ' f' + (this._frames || 0);
   }
 
   moveVector() {
@@ -626,7 +743,10 @@ export class SoccerScene extends Phaser.Scene {
     let aimY = LAYOUT.centre.y;
     if (this.cursors.up.isDown || this.keys.W.isDown) aimY -= 70;
     if (this.cursors.down.isDown || this.keys.S.isDown) aimY += 70;
-    aimY += (this.rng() - 0.5) * 24;
+    // R2 power-vs-accuracy: aim scatter grows with charge. A full-power
+    // shot can miss the 140px mouth; a placed shot stays true.
+    const scatter = this.accTradeoff ? 24 + this.charge * 110 : 24;
+    aimY += (this.rng() - 0.5) * scatter;
     const ang = Math.atan2(aimY - b.y, goalX - b.x);
     const speed = 470 + this.charge * 470;
     b.owner = null;
@@ -635,8 +755,12 @@ export class SoccerScene extends Phaser.Scene {
     b.bend = 0.8;
     b.shot = true;
     b.lastTouch = pl.side;
+    this.spBendDir = 0;
     this.sound.kick(0.4 + this.charge * 0.6);
-    this.burstPuffs(b.x, b.y, 6);
+    this.burstPuffs(b.x, b.y, 10);
+    this.rings.push({ x: b.x, y: b.y, r: 6, life: 0.35, max: 0.35 });
+    this.hitstopT = 0.06; // strike freeze: the hit lands before the ball flies
+    this.cameras.main.shake(90, 0.003);
     this.charging = false;
     this.charge = 0;
   }
@@ -713,7 +837,7 @@ export class SoccerScene extends Phaser.Scene {
       }
     }
     for (const pl of this.players) {
-      if (pl === this.active) continue;
+      if (pl === this.active && !this.selfplay) continue;
       pl.tackleCd = Math.max(0, pl.tackleCd - dt);
       pl.stumble = Math.max(0, pl.stumble - dt);
       // Formation anchors, shifted with the ball — computed first so every
@@ -730,16 +854,25 @@ export class SoccerScene extends Phaser.Scene {
         const inX = pl.side === HOME ? goalX + 18 : goalX - 18;
         tx = inX;
         ty = clamp(b.y, LAYOUT.goalMouth.top + 12, LAYOUT.goalMouth.bottom - 12);
-        // Dive at a shot heading our way.
+        // R4 keeper commits: predict the straight-line intercept, lock onto
+        // that dive line for 0.45s, re-read only after the lock expires.
+        // A straight shot is read and saved; a late bend moves the ball
+        // off the committed line.
+        pl.diveLock = Math.max(0, (pl.diveLock || 0) - dt);
         if (b.shot && b.owner === null && Math.abs(b.vx) > 420) {
           const towards = (pl.side === HOME && b.vx < 0) || (pl.side === AWAY && b.vx > 0);
-          if (towards && dist(b.x, b.y, goalX, b.y) < 460) {
-            const t = (goalX - b.x) / (b.vx || 1);
-            const predY = b.y + b.vy * t;
-            ty = clamp(predY, LAYOUT.goalMouth.top - 26, LAYOUT.goalMouth.bottom + 26);
+          if (towards && dist(b.x, b.y, goalX, b.y) < 520) {
+            if (pl.diveLock <= 0) {
+              const t = (goalX - b.x) / (b.vx || 1);
+              const predY = b.y + b.vy * t;
+              pl.diveTy = clamp(predY, LAYOUT.goalMouth.top - 26, LAYOUT.goalMouth.bottom + 26);
+              pl.diveLock = 0.45;
+            }
+            ty = pl.diveTy;
             speed = 350;
           }
         }
+        if (!b.shot) pl.diveLock = 0;
       } else if (b.owner === pl) {
         // AI ball carrier (away team only — home carrier is the user).
         pl.aiCd -= dt;
@@ -756,7 +889,7 @@ export class SoccerScene extends Phaser.Scene {
           }
         }
         const goalX = pl.side === HOME ? p.x + p.w : p.x;
-        const weave = Math.sin(this.time.now / 300 + pl.num) * 40;
+        const weave = Math.sin(this.gameT * 3.33 + pl.num) * 40;
         tx = goalX;
         ty = LAYOUT.centre.y + weave;
         speed = 185;
@@ -822,13 +955,29 @@ export class SoccerScene extends Phaser.Scene {
   aiShoot(pl) {
     const b = this.ball;
     const goalX = pl.side === HOME ? LAYOUT.pitch.x + LAYOUT.pitch.w : LAYOUT.pitch.x;
-    const aimY = LAYOUT.centre.y + (this.rng() - 0.5) * 120;
+    const gk = this.players.find((q) => q.side !== pl.side && q.role === 'GK');
+    // Self-play: aim at the centre and bend away from the keeper (bend ON),
+    // or shoot straight at the centre (bend OFF) — the ablation contrast.
+    let aimY;
+    let chargeFrac = 0.45 + this.rng() * 0.45;
+    if (this.selfplay) {
+      aimY = LAYOUT.centre.y + (this.rng() - 0.5) * 30;
+      chargeFrac = 0.6;
+      this.spBendDir = (this.bendOn && gk)
+        ? (gk.y < LAYOUT.centre.y ? 1 : -1) : 0;
+    } else {
+      aimY = LAYOUT.centre.y + (this.rng() - 0.5) * 120;
+      this.spBendDir = 0;
+    }
+    // R2 power-vs-accuracy applies to AI shots too (same scatter rule).
+    const scatter = this.accTradeoff ? 24 + chargeFrac * 110 : 24;
+    aimY += (this.rng() - 0.5) * scatter;
     const ang = Math.atan2(aimY - b.y, goalX - b.x);
-    const speed = 470 + (0.45 + this.rng() * 0.45) * 470;
+    const speed = 470 + chargeFrac * 470;
     b.owner = null;
     b.vx = Math.cos(ang) * speed;
     b.vy = Math.sin(ang) * speed;
-    b.bend = 0;
+    b.bend = 0.8;
     b.shot = true;
     b.lastTouch = pl.side;
     this.sound.kick(0.7);
@@ -847,11 +996,16 @@ export class SoccerScene extends Phaser.Scene {
       b.vy = o.vy;
       return;
     }
-    // Aftertouch bend, first 0.8s of a shot.
+    // Aftertouch bend, first 0.8s of a shot. Human: arrow keys. Self-play:
+    // a scripted steer away from the keeper (ablation: bend ON vs OFF).
     if (b.bend > 0) {
       b.bend -= dt;
-      if (this.cursors.up.isDown || this.keys.W.isDown) b.vy -= 620 * dt;
-      if (this.cursors.down.isDown || this.keys.S.isDown) b.vy += 620 * dt;
+      if (this.selfplay && b.shot && this.bendOn && this.spBendDir !== 0) {
+        b.vy += this.spBendDir * 780 * dt;
+      } else {
+        if (this.cursors.up.isDown || this.keys.W.isDown) b.vy -= 780 * dt;
+        if (this.cursors.down.isDown || this.keys.S.isDown) b.vy += 780 * dt;
+      }
     }
     b.passT = Math.max(0, b.passT - dt);
     if (b.passT <= 0) b.passReceiver = null;
@@ -947,11 +1101,13 @@ export class SoccerScene extends Phaser.Scene {
     const scorer = b.lastTouch === side
       ? this.players.find((q) => q.side === side && q.role === 'FW') || this.nearestToBall(side)
       : this.players.find((q) => q.side === side && q.role === 'FW');
+    this.scorer = scorer;
     this.state = 'goal';
     this.goalT = 2.5;
     this.updateHud();
     this.showGoalBanner(scorer, false);
     this.spawnConfetti(b.x, b.y);
+    this.rings.push({ x: b.x, y: b.y, r: 8, life: 0.5, max: 0.5 });
     this.cameras.main.shake(220, 0.008);
     this.sound.cheer();
     this.sound.whistle(1);
@@ -1000,19 +1156,21 @@ export class SoccerScene extends Phaser.Scene {
     const g = this.fxG;
     for (const pf of this.puffs) pf.life -= dt;
     this.puffs = this.puffs.filter((pf) => pf.life > 0);
+    for (const r of this.rings) r.life -= dt;
+    this.rings = this.rings.filter((r) => r.life > 0);
     // Redrawn together with confetti below in drawFx.
     this.drawFx();
   }
 
   spawnConfetti(x, y) {
     this.confetti = [];
-    for (let i = 0; i < 150; i++) {
+    for (let i = 0; i < 220; i++) {
       const ang = this.rng() * Math.PI * 2;
       const sp = 120 + this.rng() * 400;
       const streamer = this.rng() < 0.3;
       this.confetti.push({
-        x: x + (this.rng() - 0.5) * 30,
-        y: y + (this.rng() - 0.5) * 30,
+        x: x + (this.rng() - 0.5) * 120,
+        y: y + (this.rng() - 0.5) * 60,
         vx: Math.cos(ang) * sp,
         vy: Math.sin(ang) * sp - 140 - this.rng() * 260,
         rot: this.rng() * Math.PI * 2,
@@ -1061,6 +1219,14 @@ export class SoccerScene extends Phaser.Scene {
       g.fillStyle(PALETTE.paper, a);
       g.fillCircle(pf.x, pf.y, pf.r + (1 - pf.life / pf.max) * 6);
     }
+    // Shock rings: white flash, then a ring races outward along the
+    // ground (pixelfx fire-ring / small-explosion pattern, adapted to the
+    // game's vector fx layer — no drop-in Phaser effect exists).
+    for (const r of this.rings) {
+      const k = 1 - r.life / r.max;
+      g.lineStyle(1 + 4 * (1 - k), PALETTE.white, 0.9 * (1 - k));
+      g.strokeCircle(r.x, r.y, r.r + k * 46);
+    }
     // Confetti: rotated rectangles via fillPoints.
     for (const c of this.confetti) {
       if (c.alpha <= 0) continue;
@@ -1087,22 +1253,50 @@ export class SoccerScene extends Phaser.Scene {
     const g = this.trailG;
     g.clear();
     for (const t of this.trail) {
-      g.fillStyle(PALETTE.white, 0.22 * (t.life / t.max));
+      // Shots leave a hot orange trail; passes and loose balls stay white.
+      g.fillStyle(this.ball.shot ? PALETTE.orange : PALETTE.white, 0.3 * (t.life / t.max));
       g.fillCircle(t.x, t.y, 2 + 5 * (t.life / t.max));
+    }
+  }
+
+  // Crowd wave: during a goal the stands jump. Deterministic per index so
+  // a staged render is stable; driven by the clock when live.
+  drawCheer() {
+    const g = this.cheerG;
+    g.clear();
+    this.cheerDrawn = true;
+    const t = this.time.now / 110;
+    for (let i = 0; i < 90; i++) {
+      const x = 20 + ((i * 137) % 1240);
+      const jump = Math.abs(Math.sin(t + i * 1.31)) * 4;
+      const c = DOT_COLORS[i % DOT_COLORS.length];
+      g.fillStyle(c, 1);
+      g.fillCircle(x, 26 - jump, 2.6);
+      g.fillCircle(x, 694 - jump, 2.6);
     }
   }
 
   // ---------- per-frame visual sync ----------
 
   syncVisuals() {
+    if (this.state === 'goal') this.drawCheer();
+    else if (this.cheerDrawn) { this.cheerG.clear(); this.cheerDrawn = false; }
     for (const pl of this.players) {
-      pl.container.setPosition(Math.round(pl.x), Math.round(pl.y));
       // Pixel facing: quantize to a pre-drawn direction frame; running
       // alternates the two leg frames, standing uses the still frame.
       // No runtime rotation or fractional scale on the sprite (pixel rules).
+      // Goal scorer celebrates with a hop instead of standing still.
       const sp = Math.hypot(pl.vx, pl.vy);
       const dir = quantizeFacing(pl.facing);
-      const frame = sp > 40 ? (Math.floor(this.time.now / 140) % 2) : 0;
+      let yOff = 0;
+      let frame;
+      if (this.state === 'goal' && pl === this.scorer) {
+        yOff = -Math.abs(Math.sin(this.time.now / 130)) * 7;
+        frame = Math.floor(this.time.now / 130) % 2;
+      } else {
+        frame = sp > 40 ? (Math.floor(this.time.now / 140) % 2) : 0;
+      }
+      pl.container.setPosition(Math.round(pl.x), Math.round(pl.y + yOff));
       pl.image.setFrame(dir * 2 + frame);
       const isActive = this.active === pl;
       const charge = isActive && this.charging ? this.charge : 0;
